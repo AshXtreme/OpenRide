@@ -325,3 +325,176 @@ export function buildCollisionGrid(
   grid.insertAll(colliders);
   return grid;
 }
+
+/**
+ * Minimal road centerline polyline required by {@link findNearestRoadPoint}
+ * and {@link resetToNearestRoad}. Structurally compatible with `BuiltRoadSegment`.
+ */
+export interface RoadPolyline {
+  id?: number;
+  width?: number;
+  points: readonly { x: number; z: number }[];
+}
+
+/**
+ * World-space pose snapped to the closest point on a road centerline.
+ */
+export interface RoadResetPoint {
+  /** Snapped world X coordinate in meters. */
+  x: number;
+  /** Snapped world Z coordinate in meters. */
+  z: number;
+  /** Three.js Y-axis heading aligned with the road tangent (`0 = -Z` North). */
+  heading: number;
+  /** Euclidean distance in meters from the original position to this road point. */
+  distance: number;
+}
+
+/**
+ * Minimal mutable bike pose reset by {@link resetToNearestRoad}.
+ */
+export interface ResettableBikeState {
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  speed: number;
+  heading: number;
+  leanAngle: number;
+  steerAngle: number;
+  smoothSteer: number;
+  isBoosting: boolean;
+  isDrifting: boolean;
+}
+
+/**
+ * Finds the closest point on any road segment centerline to `(x, z)` and computes
+ * an aligned Three.js Y-axis heading (`0 = -Z` North).
+ *
+ * @param x - Query X position in meters.
+ * @param z - Query Z position in meters.
+ * @param roadSegments - Projected road polylines (from `buildRoadGeometries`).
+ * @param preferredHeading - Optional current heading so the snapped direction preserves travel orientation.
+ * @returns Closest road point and aligned heading, or `null` when no road segments exist.
+ */
+export function findNearestRoadPoint(
+  x: number,
+  z: number,
+  roadSegments: readonly RoadPolyline[],
+  preferredHeading?: number
+): RoadResetPoint | null {
+  let bestDistSq = Infinity;
+  let bestX = 0;
+  let bestZ = 0;
+  let bestHeading = 0;
+  let found = false;
+
+  const prefFwdX = preferredHeading !== undefined ? -Math.sin(preferredHeading) : 0;
+  const prefFwdZ = preferredHeading !== undefined ? -Math.cos(preferredHeading) : 0;
+
+  for (let s = 0; s < roadSegments.length; s++) {
+    const pts = roadSegments[s].points;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      const abx = b.x - a.x;
+      const abz = b.z - a.z;
+      const abLenSq = abx * abx + abz * abz;
+      if (abLenSq < 1e-6) {
+        continue;
+      }
+
+      const rawT = ((x - a.x) * abx + (z - a.z) * abz) / abLenSq;
+      const t = rawT < 0 ? 0 : rawT > 1 ? 1 : rawT;
+      const cx = a.x + abx * t;
+      const cz = a.z + abz * t;
+
+      const dx = x - cx;
+      const dz = z - cz;
+      const distSq = dx * dx + dz * dz;
+
+      if (distSq < bestDistSq) {
+        bestDistSq = distSq;
+        bestX = cx;
+        bestZ = cz;
+
+        // Forward vector for Three.js heading θ is (-sin θ, -cos θ), so θ = atan2(-tx, -tz).
+        let tx = abx;
+        let tz = abz;
+        if (preferredHeading !== undefined && tx * prefFwdX + tz * prefFwdZ < 0) {
+          tx = -tx;
+          tz = -tz;
+        }
+        bestHeading = Math.atan2(-tx, -tz);
+        found = true;
+      }
+    }
+  }
+
+  if (!found) {
+    return null;
+  }
+
+  return {
+    x: bestX,
+    z: bestZ,
+    heading: bestHeading,
+    distance: Math.sqrt(bestDistSq),
+  };
+}
+
+/**
+ * Resets a bike state onto the nearest road centerline, zeroes velocity and lean,
+ * and pushes out of any rare overlapping building collider if a grid is supplied.
+ *
+ * @param state - Mutable bike physics state to reset in place.
+ * @param roadSegments - Projected road polylines (from `buildRoadGeometries`).
+ * @param options - Optional spatial hash grid and actor radius for final clearance.
+ * @returns The snapped road point, or `null` when falling back to origin `(0, 0)`.
+ */
+export function resetToNearestRoad(
+  state: ResettableBikeState,
+  roadSegments: readonly RoadPolyline[],
+  options?: {
+    collisionGrid?: SpatialHashGrid | null;
+    actorRadius?: number;
+  }
+): RoadResetPoint | null {
+  const nearest = findNearestRoadPoint(
+    state.x,
+    state.z,
+    roadSegments,
+    state.heading
+  );
+
+  if (nearest) {
+    state.x = nearest.x;
+    state.z = nearest.z;
+    state.heading = nearest.heading;
+  } else {
+    state.x = 0;
+    state.z = 0;
+    state.heading = 0;
+  }
+
+  if (options?.collisionGrid) {
+    const resolved = options.collisionGrid.resolveCircleCollision(
+      state.x,
+      state.z,
+      options.actorRadius ?? 0.85
+    );
+    state.x = resolved.x;
+    state.z = resolved.z;
+  }
+
+  state.vx = 0;
+  state.vz = 0;
+  state.speed = 0;
+  state.leanAngle = 0;
+  state.steerAngle = 0;
+  state.smoothSteer = 0;
+  state.isBoosting = false;
+  state.isDrifting = false;
+
+  return nearest;
+}

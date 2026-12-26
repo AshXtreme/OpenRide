@@ -1,7 +1,11 @@
 import { create } from 'zustand';
+import { engineSound } from '../core/audio/engineSound';
 
-/** Active camera rig mode. */
-export type CameraMode = 'chase' | 'orbit';
+/** Active camera rig mode cycled with the `C` key. */
+export type CameraMode = 'chase' | 'fpv' | 'orbit';
+
+/** Atmospheric lighting and sky preset. */
+export type TimeOfDay = 'golden' | 'noon' | 'night';
 
 /** Lifecycle status for fetching and building the active OSM city. */
 export type CityLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
@@ -14,6 +18,16 @@ export interface LocationPreset {
   lat: number;
   lon: number;
   radius: number;
+}
+
+/** Throttled (~12 Hz) bike display metrics synced from mutable physics refs. */
+export interface BikeTelemetry {
+  speedKmh: number;
+  headingDeg: number;
+  bikeX: number;
+  bikeZ: number;
+  isBoosting: boolean;
+  isDrifting: boolean;
 }
 
 /**
@@ -54,6 +68,18 @@ export const LOCATION_PRESETS: readonly LocationPreset[] = [
   },
 ] as const;
 
+const CAMERA_CYCLE: Readonly<Record<CameraMode, CameraMode>> = {
+  chase: 'fpv',
+  fpv: 'orbit',
+  orbit: 'chase',
+};
+
+const TIME_OF_DAY_CYCLE: Readonly<Record<TimeOfDay, TimeOfDay>> = {
+  golden: 'noon',
+  noon: 'night',
+  night: 'golden',
+};
+
 interface CityStatusUpdate {
   status: CityLoadStatus;
   message: string;
@@ -67,6 +93,14 @@ interface GameStoreState {
   setCameraMode: (mode: CameraMode) => void;
   toggleCameraMode: () => void;
 
+  timeOfDay: TimeOfDay;
+  setTimeOfDay: (mode: TimeOfDay) => void;
+  cycleTimeOfDay: () => void;
+
+  isMuted: boolean;
+  setMuted: (muted: boolean) => void;
+  toggleMute: () => void;
+
   activeLocation: LocationPreset;
   setActiveLocation: (location: LocationPreset) => void;
 
@@ -76,19 +110,52 @@ interface GameStoreState {
   roadCount: number;
   buildingCount: number;
   setCityStatus: (update: CityStatusUpdate) => void;
+
+  speedKmh: number;
+  headingDeg: number;
+  bikeX: number;
+  bikeZ: number;
+  isBoosting: boolean;
+  isDrifting: boolean;
+  updateTelemetry: (telemetry: BikeTelemetry) => void;
 }
 
 /**
- * Lightweight Zustand store for UI, location presets, and loading state.
- * Frame-rate-critical bike transforms stay in mutable refs inside R3F.
+ * Lightweight Zustand store for UI, location presets, lighting, audio mute,
+ * loading state, and throttled (~12 Hz) display telemetry.
  */
 export const useGameStore = create<GameStoreState>((set) => ({
   cameraMode: 'chase',
   setCameraMode: (cameraMode) => set({ cameraMode }),
   toggleCameraMode: () =>
     set((state) => ({
-      cameraMode: state.cameraMode === 'chase' ? 'orbit' : 'chase',
+      cameraMode: CAMERA_CYCLE[state.cameraMode],
     })),
+
+  timeOfDay: 'golden',
+  setTimeOfDay: (timeOfDay) => set({ timeOfDay }),
+  cycleTimeOfDay: () =>
+    set((state) => ({
+      timeOfDay: TIME_OF_DAY_CYCLE[state.timeOfDay],
+    })),
+
+  isMuted: false,
+  setMuted: (isMuted) => {
+    engineSound.setMuted(isMuted);
+    if (!isMuted) {
+      engineSound.unlock();
+    }
+    set({ isMuted });
+  },
+  toggleMute: () =>
+    set((state) => {
+      const nextMuted = !state.isMuted;
+      engineSound.setMuted(nextMuted);
+      if (!nextMuted) {
+        engineSound.unlock();
+      }
+      return { isMuted: nextMuted };
+    }),
 
   activeLocation: LOCATION_PRESETS[0],
   setActiveLocation: (activeLocation) =>
@@ -113,4 +180,12 @@ export const useGameStore = create<GameStoreState>((set) => ({
       buildingCount:
         buildingCount !== undefined ? buildingCount : state.buildingCount,
     })),
+
+  speedKmh: 0,
+  headingDeg: 0,
+  bikeX: 0,
+  bikeZ: 0,
+  isBoosting: false,
+  isDrifting: false,
+  updateTelemetry: (telemetry) => set(telemetry),
 }));

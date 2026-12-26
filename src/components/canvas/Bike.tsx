@@ -1,9 +1,26 @@
-import { forwardRef, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useRef, type RefObject } from 'react';
+import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { engineSound } from '../../core/audio/engineSound';
+import { GeoProjector } from '../../core/osm/projection';
+import {
+  applyCollisionResponse,
+  createBikeInput,
+  createBikeState,
+  DEFAULT_BIKE_CONFIG,
+  stepBikePhysics,
+  type BikePhysicsState,
+} from '../../core/physics/bikeController';
+import {
+  createCollisionResult,
+  resetToNearestRoad,
+} from '../../core/physics/collision';
+import { useGameStore } from '../../store/useGameStore';
+import type { CityWorldData } from './CityMesh';
 
 /**
- * Articulated refs exposed by {@link Bike} so the physics loop can animate
- * leaning, steering, and wheel spin without triggering React re-renders.
+ * Articulated refs and read-only physics accessor exposed by {@link Bike} so
+ * camera rigs can read live transforms without triggering React re-renders.
  */
 export interface BikeHandle {
   /** Root world-space group oriented with forward along `-Z`. */
@@ -16,7 +33,23 @@ export interface BikeHandle {
   frontWheel: THREE.Group | null;
   /** Rear wheel group rotated around local `X` for rolling spin. */
   rearWheel: THREE.Group | null;
+  /** Returns the mutable physics state ref value (zero allocations). */
+  getPhysicsState: () => Readonly<BikePhysicsState>;
 }
+
+interface BikeProps {
+  /** Mutable ref holding the active city's spatial hash grid and road centerlines. */
+  worldRef: RefObject<CityWorldData | null>;
+}
+
+/** Interval between throttled HUD telemetry syncs to Zustand (~12 Hz). */
+const TELEMETRY_INTERVAL_SEC = 1 / 12;
+
+/** Maximum frame delta processed per physics tick (anti-spiral / tab-switch guard). */
+const MAX_FRAME_DELTA_SEC = 0.05;
+
+/** Speed threshold above which physics uses 2 substeps per frame to prevent tunneling. */
+const SUBSTEP_SPEED_THRESHOLD = 14;
 
 const WHEEL_RADIUS = 0.24;
 const TIRE_TUBE = 0.075;
@@ -88,15 +121,34 @@ function Wheel({ tireWidthScale = 1 }: WheelProps) {
 }
 
 /**
- * Articulated placeholder street motorcycle facing `-Z` (North).
- * Exposes separate refs for body lean, fork steering, and wheel rotation.
+ * Articulated street motorcycle facing `-Z` (North).
+ * Runs kinematic arcade-sim physics and O(1) spatial hash grid collision inside
+ * `useFrame` using mutable refs (zero React re-renders) and syncs display
+ * telemetry to `useGameStore` at ~12 Hz.
  */
-export const Bike = forwardRef<BikeHandle>(function Bike(_, ref) {
+export const Bike = forwardRef<BikeHandle, BikeProps>(function Bike({ worldRef }, ref) {
   const rootRef = useRef<THREE.Group>(null);
   const bodyRef = useRef<THREE.Group>(null);
   const frontForkRef = useRef<THREE.Group>(null);
   const frontWheelRef = useRef<THREE.Group>(null);
   const rearWheelRef = useRef<THREE.Group>(null);
+
+  const physicsRef = useRef<BikePhysicsState>(createBikeState(0, 0, 0));
+  const inputRef = useRef(createBikeInput());
+  const collisionRef = useRef(createCollisionResult());
+  const telemetryAccumRef = useRef(0);
+  const lastLocationKeyRef = useRef<string | null>(null);
+
+  const headlightRef = useRef<THREE.SpotLight>(null);
+  const headlightTargetRef = useRef<THREE.Object3D>(null);
+  const isNight = useGameStore((state) => state.timeOfDay === 'night');
+
+  // Wire headlight SpotLight target so beam follows fork steering & bike lean.
+  useEffect(() => {
+    if (isNight && headlightRef.current && headlightTargetRef.current) {
+      headlightRef.current.target = headlightTargetRef.current;
+    }
+  }, [isNight]);
 
   useImperativeHandle(
     ref,
@@ -116,9 +168,201 @@ export const Bike = forwardRef<BikeHandle>(function Bike(_, ref) {
       get rearWheel() {
         return rearWheelRef.current;
       },
+      getPhysicsState: () => physicsRef.current,
     }),
     []
   );
+
+  // Bind keyboard controls into mutable refs (never triggers React re-renders).
+  useEffect(() => {
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      const el = target as HTMLElement | null;
+      return Boolean(
+        el &&
+          (el.tagName === 'INPUT' ||
+            el.tagName === 'TEXTAREA' ||
+            el.tagName === 'SELECT' ||
+            el.isContentEditable)
+      );
+    };
+
+    const setKeyState = (code: string, pressed: boolean) => {
+      const input = inputRef.current;
+      switch (code) {
+        case 'KeyW':
+        case 'ArrowUp':
+          input.throttle = pressed;
+          break;
+        case 'KeyS':
+        case 'ArrowDown':
+          input.brake = pressed;
+          break;
+        case 'KeyA':
+        case 'ArrowLeft':
+          input.left = pressed;
+          break;
+        case 'KeyD':
+        case 'ArrowRight':
+          input.right = pressed;
+          break;
+        case 'Space':
+          input.drift = pressed;
+          break;
+        case 'ShiftLeft':
+        case 'ShiftRight':
+          input.boost = pressed;
+          break;
+      }
+    };
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isEditableTarget(event.target)) {
+        return;
+      }
+      engineSound.unlock();
+      if (
+        event.code === 'Space' ||
+        event.code === 'ArrowUp' ||
+        event.code === 'ArrowDown' ||
+        event.code === 'ArrowLeft' ||
+        event.code === 'ArrowRight'
+      ) {
+        event.preventDefault();
+      }
+      if (event.code === 'KeyM' && !event.repeat) {
+        useGameStore.getState().toggleMute();
+        return;
+      }
+      if (event.code === 'KeyR' && !event.repeat) {
+        const world = worldRef.current;
+        resetToNearestRoad(physicsRef.current, world?.roadSegments ?? [], {
+          collisionGrid: world?.collisionGrid ?? null,
+          actorRadius: DEFAULT_BIKE_CONFIG.collisionRadius,
+        });
+        // Force immediate telemetry refresh after reset.
+        telemetryAccumRef.current = TELEMETRY_INTERVAL_SEC;
+        return;
+      }
+      setKeyState(event.code, true);
+    };
+
+    const onKeyUp = (event: KeyboardEvent) => {
+      setKeyState(event.code, false);
+    };
+
+    const onBlur = () => {
+      const input = inputRef.current;
+      input.throttle = false;
+      input.brake = false;
+      input.left = false;
+      input.right = false;
+      input.drift = false;
+      input.boost = false;
+    };
+
+    const onPointerDown = () => {
+      engineSound.unlock();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pointerdown', onPointerDown, { once: true });
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [worldRef]);
+
+  useFrame((_, delta) => {
+    const state = physicsRef.current;
+    const world = worldRef.current;
+
+    // Auto-place bike safely onto the nearest road when a new city finishes loading.
+    if (world && world.locationKey !== lastLocationKeyRef.current) {
+      lastLocationKeyRef.current = world.locationKey;
+      state.x = 0;
+      state.z = 0;
+      state.heading = 0;
+      resetToNearestRoad(state, world.roadSegments, {
+        collisionGrid: world.collisionGrid,
+        actorRadius: DEFAULT_BIKE_CONFIG.collisionRadius,
+      });
+      telemetryAccumRef.current = TELEMETRY_INTERVAL_SEC;
+    }
+
+    const clampedDelta = Math.min(delta, MAX_FRAME_DELTA_SEC);
+    const steps = Math.abs(state.speed) > SUBSTEP_SPEED_THRESHOLD ? 2 : 1;
+    const stepDt = clampedDelta / steps;
+    const collisionGrid = world?.collisionGrid ?? null;
+    const collision = collisionRef.current;
+
+    for (let i = 0; i < steps; i++) {
+      stepBikePhysics(state, inputRef.current, stepDt, DEFAULT_BIKE_CONFIG);
+
+      if (collisionGrid) {
+        collisionGrid.resolveCircleCollision(
+          state.x,
+          state.z,
+          DEFAULT_BIKE_CONFIG.collisionRadius,
+          collision
+        );
+        if (collision.hit) {
+          applyCollisionResponse(state, collision, DEFAULT_BIKE_CONFIG);
+        }
+      }
+    }
+
+    // Apply articulated transforms directly to Three.js objects (zero React state).
+    const root = rootRef.current;
+    if (root) {
+      root.position.set(state.x, 0, state.z);
+      root.rotation.y = state.heading;
+    }
+    const body = bodyRef.current;
+    if (body) {
+      body.rotation.z = state.leanAngle;
+    }
+    const frontFork = frontForkRef.current;
+    if (frontFork) {
+      frontFork.rotation.y = state.steerAngle;
+    }
+    const frontWheel = frontWheelRef.current;
+    if (frontWheel) {
+      frontWheel.rotation.x = state.wheelAngle;
+    }
+    const rearWheel = rearWheelRef.current;
+    if (rearWheel) {
+      rearWheel.rotation.x = state.wheelAngle;
+    }
+
+    // Update procedural engine & wind audio smoothly (no React re-renders).
+    engineSound.update({
+      speed: state.speed,
+      maxSpeed: DEFAULT_BIKE_CONFIG.maxSpeed,
+      isBoosting: state.isBoosting,
+      isDrifting: state.isDrifting,
+      throttle: inputRef.current.throttle,
+    });
+
+    // Throttle display metric updates to Zustand at ~12 Hz.
+    telemetryAccumRef.current += clampedDelta;
+    if (telemetryAccumRef.current >= TELEMETRY_INTERVAL_SEC) {
+      telemetryAccumRef.current = 0;
+      useGameStore.getState().updateTelemetry({
+        speedKmh: Math.round(Math.abs(state.speed) * 3.6),
+        headingDeg: Math.round(
+          GeoProjector.headingToCompassDegrees(state.heading)
+        ) % 360,
+        bikeX: state.x,
+        bikeZ: state.z,
+        isBoosting: state.isBoosting,
+        isDrifting: state.isDrifting,
+      });
+    }
+  });
 
   return (
     <group ref={rootRef} name="bike-root">
@@ -235,7 +479,7 @@ export const Bike = forwardRef<BikeHandle>(function Bike(_, ref) {
             <meshStandardMaterial
               color="#ff3b30"
               emissive="#ff2d20"
-              emissiveIntensity={2.2}
+              emissiveIntensity={isNight ? 2.8 : 2.2}
               toneMapped={false}
             />
           </mesh>
@@ -361,11 +605,26 @@ export const Bike = forwardRef<BikeHandle>(function Bike(_, ref) {
                 <meshStandardMaterial
                   color="#fff8e1"
                   emissive="#ffe7a8"
-                  emissiveIntensity={2.0}
+                  emissiveIntensity={isNight ? 3.2 : 2.0}
                   roughness={0.1}
                   toneMapped={false}
                 />
               </mesh>
+              {isNight && (
+                <>
+                  <spotLight
+                    ref={headlightRef}
+                    position={[0, 0, -0.08]}
+                    color="#fff1cc"
+                    intensity={68}
+                    distance={58}
+                    angle={0.48}
+                    penumbra={0.65}
+                    decay={1.8}
+                  />
+                  <object3D ref={headlightTargetRef} position={[0, -0.8, -18]} />
+                </>
+              )}
             </group>
 
             {/* Front wheel */}

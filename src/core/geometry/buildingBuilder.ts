@@ -102,13 +102,14 @@ export function resolveBuildingHeight(
 }
 
 /**
- * Projects an OSM building way's node IDs into a sanitized open polygon ring.
+ * Projects an OSM building way's node IDs into a sanitized open polygon ring
+ * plus its horizontal footprint area in square meters.
  */
 function extractFootprint(
   way: OsmWay,
   nodes: Map<number, OsmNode>,
   projector: GeoProjector
-): LocalPoint[] | null {
+): { ring: LocalPoint[]; area: number } | null {
   const ring: LocalPoint[] = [];
 
   for (const nodeId of way.nodes) {
@@ -148,11 +149,12 @@ function extractFootprint(
     doubleArea += a.x * b.z - b.x * a.z;
   }
 
-  if (Math.abs(doubleArea) * 0.5 < MIN_FOOTPRINT_AREA) {
+  const area = Math.abs(doubleArea) * 0.5;
+  if (area < MIN_FOOTPRINT_AREA) {
     return null;
   }
 
-  return ring;
+  return { ring, area };
 }
 
 /**
@@ -192,6 +194,7 @@ function extrudeFootprint(
   height: number,
   baseElevation: number,
   wayId: number,
+  footprintArea: number,
   bakeVertexColors: boolean
 ): THREE.BufferGeometry {
   // Shape uses (x, -z) so rotating -Math.PI / 2 around X maps:
@@ -224,21 +227,37 @@ function extrudeFootprint(
   }
 
   if (bakeVertexColors) {
-    const positionCount = geometry.getAttribute('position').count;
+    const posAttr = geometry.getAttribute('position');
+    const positionCount = posAttr.count;
     const colors = new Float32Array(positionCount * 3);
     const seed = hashWayId(wayId);
-    // Subtle neutral urban palette variation (cool concrete to warm sandstone).
-    const shade = 0.62 + seed * 0.28;
-    const warmth = (hashWayId(wayId + 17) - 0.5) * 0.06;
-    const r = Math.min(Math.max(shade + warmth, 0), 1);
-    const g = Math.min(Math.max(shade, 0), 1);
-    const b = Math.min(Math.max(shade - warmth, 0), 1);
+    const heightRatio = Math.min(height / 36, 1);
+    const largeFootprintFactor = Math.min(footprintArea / 1200, 1);
 
+    // Architectural palette driven by height & footprint:
+    // - Low/small buildings: warmer plaster & sandstone
+    // - Tall/large structures: slightly cooler glass & brushed concrete
+    const baseShade = 0.64 + seed * 0.24 - largeFootprintFactor * 0.08;
+    const warmth =
+      (1 - heightRatio) * 0.065 -
+      heightRatio * 0.055 +
+      (hashWayId(wayId + 17) - 0.5) * 0.05;
+    const roofTint = 0.9;
+
+    const rBase = Math.min(Math.max(baseShade + warmth, 0.28), 0.98);
+    const gBase = Math.min(Math.max(baseShade + warmth * 0.25, 0.28), 0.98);
+    const bBase = Math.min(Math.max(baseShade - warmth * 0.85, 0.28), 0.98);
+
+    const normalAttr = geometry.getAttribute('normal');
     for (let i = 0; i < positionCount; i++) {
       const base = i * 3;
-      colors[base] = r;
-      colors[base + 1] = g;
-      colors[base + 2] = b;
+      const isRoof = normalAttr ? normalAttr.getY(i) > 0.7 : false;
+      const y = posAttr.getY(i);
+      // Subtle ambient grounding near street level for depth.
+      const groundAO = isRoof ? roofTint : 0.76 + Math.min(y / 14, 1) * 0.24;
+      colors[base] = rBase * groundAO;
+      colors[base + 1] = gBase * groundAO;
+      colors[base + 2] = bBase * groundAO;
     }
 
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
@@ -281,21 +300,22 @@ export function buildBuildingGeometries(
 
   try {
     for (const way of buildingWays) {
-      const ring = extractFootprint(way, nodes, projector);
-      if (!ring) {
+      const footprint = extractFootprint(way, nodes, projector);
+      if (!footprint) {
         continue;
       }
 
       const height = resolveBuildingHeight(way.tags, way.id);
       const geometry = extrudeFootprint(
-        ring,
+        footprint.ring,
         height,
         baseElevation,
         way.id,
+        footprint.area,
         bakeVertexColors
       );
       extrudedGeometries.push(geometry);
-      colliders.push(computeBoundingCircle(way.id, ring, height));
+      colliders.push(computeBoundingCircle(way.id, footprint.ring, height));
     }
 
     let merged: THREE.BufferGeometry | null = null;

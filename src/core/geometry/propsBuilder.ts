@@ -1,6 +1,24 @@
 import * as THREE from 'three';
 import type { BuiltRoadSegment } from './roadBuilder';
 
+/** Default highway classes receiving dashed center lane markings. */
+export const DEFAULT_LANE_MARKING_HIGHWAYS: readonly string[] = [
+  'motorway',
+  'trunk',
+  'primary',
+  'secondary',
+];
+
+/**
+ * Shared physical dimensions for streetlamp poles and luminaire bulbs so
+ * `propsBuilder.ts` and `CityMesh.tsx` align cleanly.
+ */
+export const STREET_LAMP_DIMENSIONS = {
+  poleHeight: 6.2,
+  armReach: 1.45,
+  bulbHeight: 6.08,
+} as const;
+
 /**
  * Configuration options for instanced street prop transform generation.
  */
@@ -15,6 +33,8 @@ export interface PropsBuildOptions {
   markingElevation?: number;
   /** Minimum road width in meters required to receive dashed center markings. Defaults to `6`. */
   minLaneMarkingWidth?: number;
+  /** OSM highway classes eligible for dashed center lane markings. */
+  laneMarkingHighways?: readonly string[];
   /** Distance between consecutive streetlamps along a road in meters. Defaults to `28`. */
   lampSpacing?: number;
   /** Outward offset from the road edge/curb to the lamp pole base in meters. Defaults to `0.85`. */
@@ -60,6 +80,7 @@ export function buildPropTransforms(
     dashWidth = 0.18,
     markingElevation = 0.035,
     minLaneMarkingWidth = 6,
+    laneMarkingHighways = DEFAULT_LANE_MARKING_HIGHWAYS,
     lampSpacing = 28,
     lampOffsetFromCurb = 0.85,
     minLampRoadWidth = 5.5,
@@ -67,6 +88,7 @@ export function buildPropTransforms(
     lampBaseElevation = 0,
   } = options;
 
+  const laneMarkingHighwaySet = new Set(laneMarkingHighways);
   const laneMarkingMatrices: THREE.Matrix4[] = [];
   const streetlampMatrices: THREE.Matrix4[] = [];
 
@@ -81,12 +103,13 @@ export function buildPropTransforms(
   const upAxis = new THREE.Vector3(0, 1, 0);
 
   for (const segment of segments) {
-    const { points, width } = segment;
+    const { points, width, highway } = segment;
     if (points.length < 2) {
       continue;
     }
 
-    const drawMarkings = width >= minLaneMarkingWidth;
+    const drawMarkings =
+      width >= minLaneMarkingWidth && laneMarkingHighwaySet.has(highway);
     const drawLamps = width >= minLampRoadWidth;
     if (!drawMarkings && !drawLamps) {
       continue;
